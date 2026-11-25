@@ -283,15 +283,70 @@ app.get("/api/prefill/:token", (req, res) => {
 const MAUTIC_BASE = process.env.MAUTIC_BASE || "https://m.inhumario.com";
 const MAUTIC_GUIA_FORM_ID = process.env.MAUTIC_GUIA_FORM_ID; // id del form "guia-automatizaciones"
 
+// ── Antibots del formulario de la guía (25-11-2026) ─────────────────────────
+// Sin captcha visible. Filtros en el servidor; al bot se le finge éxito:
+//  1) campo trampa `website` (ya existía);
+//  2) token firmado `ft` con la hora de carga de la página (GET /api/ft): sin
+//     token válido, o enviado a menos de FT_MIN_MS de cargar → bot;
+//  3) Gmail con 4 o más puntos en el usuario (p. ej. a.b.c.d.e1@gmail.com) → bot.
+// El secreto se deriva de env ya existentes para que sobreviva a los redeploys.
+const FT_SECRET = process.env.FORM_SECRET || crypto.createHash("sha256")
+  .update("inhumario-ft|" + (SMTP_PASS || "") + "|" + (MAUTIC_GUIA_FORM_ID || "")).digest("hex");
+const FT_MIN_MS = 3000;                 // nadie escribe su email en menos de 3 s
+const FT_MAX_MS = 48 * 60 * 60 * 1000;  // pestaña abierta hasta 2 días
+
+function firmaFt(ts) {
+  return crypto.createHmac("sha256", FT_SECRET).update(String(ts)).digest("base64url").slice(0, 22);
+}
+app.get("/api/ft", (req, res) => {
+  res.set("Cache-Control", "no-store");
+  const ts = Date.now();
+  res.json({ t: `${ts}.${firmaFt(ts)}` });
+});
+// Motivos con los que se devuelve error visible ("recarga la página") en vez de
+// fingir éxito: una persona con la página antigua en caché o sin token puede
+// reintentar; al bot le da igual.
+const FT_RECARGAR = new Set(["sin_token", "token_falso", "token_caducado"]);
+
+// null si pasa; si no, el motivo (solo para el log).
+function motivoBot(req, email, origen) {
+  if (req.body.website && String(req.body.website).length > 0) return "honeypot";
+  const m = /^([^@]+)@(gmail|googlemail)\.com$/i.exec(email || "");
+  if (m && (m[1].match(/\./g) || []).length >= 4) return "gmail_puntos";
+  // Alta de servidor a servidor desde la app de reseñas (App Respuesta de
+  // opiniones, main.py → /api/newsletter, origen "alta-app"): no tiene token.
+  // Un navegador siempre manda cabecera Origin en un POST con fetch.
+  if (origen === "alta-app" && !req.headers.origin) return null;
+  const [tsStr, sig] = String(req.body.ft || "").split(".");
+  const ts = parseInt(tsStr, 10);
+  if (!ts || !sig) return "sin_token";
+  const a = Buffer.from(String(sig)), b = Buffer.from(firmaFt(ts));
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return "token_falso";
+  const edad = Date.now() - ts;
+  if (edad < FT_MIN_MS) return "demasiado_rapido";
+  if (edad > FT_MAX_MS) return "token_caducado";
+  return null;
+}
+function enmascara(email) {
+  const [u, d] = String(email || "").split("@");
+  return (u || "").slice(0, 3) + "***@" + (d || "");
+}
+
 async function altaGuia(req, res, origenPorDefecto) {
   const ip = (req.headers["x-forwarded-for"] || req.ip || "").split(",")[0].trim();
-  if (req.body.website && req.body.website.length > 0) {
-    return res.status(200).json({ ok: true }); // honeypot
+  const email = clean(req.body.email, 200);
+  const origen = clean(req.body.origen, 60) || origenPorDefecto;
+  const bot = motivoBot(req, email, origen);
+  if (bot) {
+    console.warn(`[GUIA] descartado (${bot}) ip=${ip} origen=${origen} email=${enmascara(email)}`);
+    if (FT_RECARGAR.has(bot)) {
+      return res.status(400).json({ ok: false, error: "La página ha caducado: recárgala e inténtalo de nuevo." });
+    }
+    return res.status(200).json({ ok: true }); // fingir éxito al bot
   }
   if (!rateLimit(ip)) {
     return res.status(429).json({ ok: false, error: "Demasiados envíos. Inténtalo más tarde." });
   }
-  const email = clean(req.body.email, 200);
   if (!isEmail(email)) {
     return res.status(400).json({ ok: false, error: "Email no válido." });
   }
@@ -299,7 +354,6 @@ async function altaGuia(req, res, origenPorDefecto) {
     console.error("[GUIA] MAUTIC_GUIA_FORM_ID no configurado");
     return res.status(500).json({ ok: false, error: "Servicio no disponible." });
   }
-  const origen = clean(req.body.origen, 60) || origenPorDefecto;
   try {
     const body = new URLSearchParams();
     body.set("mauticform[email]", email);
@@ -509,12 +563,22 @@ ${content}
 
   const gForm = document.getElementById('guia-form');
   if (gForm) {
+    // Antibots: token con la hora de carga (sin captcha). Si no llegó, se pide otra vez al enviar.
+    let gT0 = 0;
+    const gPedirFt = () => fetch('/api/ft', { cache: 'no-store' }).then(r => r.json())
+      .then(j => { gT0 = Date.now(); return j.t || ''; }).catch(() => '');
+    let gFt = gPedirFt();
     gForm.addEventListener('submit', async (e) => {
       e.preventDefault();
       const status = document.getElementById('guia-status');
       const data = Object.fromEntries(new FormData(gForm));
       data.origen = new URLSearchParams(location.search).get('de') || 'blog';
       status.textContent = 'Un momento…';
+      let ft = await gFt;
+      if (!ft) { gFt = gPedirFt(); ft = await gFt; }
+      const falta = 3300 - (Date.now() - gT0);
+      if (falta > 0) await new Promise(r => setTimeout(r, falta));
+      data.ft = ft;
       try {
         const r = await fetch('/api/guia', {
           method: 'POST',

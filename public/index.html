@@ -396,12 +396,22 @@
   // Newsletter
   const nlForm = document.getElementById('newsletter-form');
   if (nlForm) {
+    // Antibots: token con la hora de carga (sin captcha). Si no llegó, se pide otra vez al enviar.
+    let nlT0 = 0;
+    const nlPedirFt = () => fetch('/api/ft', { cache: 'no-store' }).then(r => r.json())
+      .then(j => { nlT0 = Date.now(); return j.t || ''; }).catch(() => '');
+    let nlFt = nlPedirFt();
     nlForm.addEventListener('submit', async (e) => {
       e.preventDefault();
       const status = document.getElementById('newsletter-status');
       const data = Object.fromEntries(new FormData(nlForm));
       data.origen = new URLSearchParams(location.search).get('de') || 'home';
       status.textContent = 'Un momento…';
+      let ft = await nlFt;
+      if (!ft) { nlFt = nlPedirFt(); ft = await nlFt; }
+      const falta = 3300 - (Date.now() - nlT0);
+      if (falta > 0) await new Promise(r => setTimeout(r, falta));
+      data.ft = ft;
       try {
         const r = await fetch('/api/guia', {
           method: 'POST',
