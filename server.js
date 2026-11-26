@@ -283,6 +283,7 @@ app.get("/api/prefill/:token", (req, res) => {
 const MAUTIC_BASE = process.env.MAUTIC_BASE || "https://m.inhumario.com";
 const MAUTIC_GUIA_FORM_ID = process.env.MAUTIC_GUIA_FORM_ID; // id del form "guia-automatizaciones"
 const MAUTIC_FORM_KEY = process.env.MAUTIC_FORM_KEY || ""; // clave compartida con Mautic (Infisical mautic_inhumario)
+if (!MAUTIC_FORM_KEY) console.error("[GUIA] ⚠️ MAUTIC_FORM_KEY vacía: Mautic rechazará (403) todas las altas de la guía");
 
 // ── Antibots del formulario de la guía (25-11-2026) ─────────────────────────
 // Sin captcha visible. Filtros en el servidor; al bot se le finge éxito:
@@ -353,11 +354,6 @@ async function altaGuia(req, res, origenPorDefecto) {
   if (!rateLimit(ip)) {
     return res.status(429).json({ ok: false, error: "Demasiados envíos. Inténtalo más tarde." });
   }
-  // Rastro de cada alta aceptada, para afinar los antibots si se cuela algo.
-  const h = req.headers;
-  console.log(`[GUIA] aceptada ip=${ip} origen=${origen} email=${enmascara(email)} wd=${req.body.wd ?? "-"}` +
-    ` origin=${h.origin || "-"} referer=${h.referer || "-"} sfs=${h["sec-fetch-site"] || "-"}` +
-    ` lang=${(h["accept-language"] || "-").slice(0, 20)} ua=${String(h["user-agent"] || "-").slice(0, 160)}`);
   if (!isEmail(email)) {
     return res.status(400).json({ ok: false, error: "Email no válido." });
   }
@@ -388,6 +384,11 @@ async function altaGuia(req, res, origenPorDefecto) {
       console.error("[GUIA] Mautic", r.status, (await r.text()).slice(0, 300));
       return res.status(500).json({ ok: false, error: "No se pudo completar el alta. Inténtalo más tarde." });
     }
+    // Rastro de cada alta aceptada, para afinar los antibots si se cuela algo.
+    const h = req.headers;
+    console.log(`[GUIA] aceptada ip=${ip} origen=${origen} email=${enmascara(email)} wd=${req.body.wd ?? "-"}` +
+      ` origin=${h.origin || "-"} referer=${h.referer || "-"} sfs=${h["sec-fetch-site"] || "-"}` +
+      ` lang=${(h["accept-language"] || "-").slice(0, 20)} ua=${String(h["user-agent"] || "-").slice(0, 160)}`);
     return res.json({ ok: true });
   } catch (err) {
     console.error("[GUIA] error:", err.message);
