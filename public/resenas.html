@@ -418,6 +418,7 @@
       const falta = 3300 - (Date.now() - nlT0);
       if (falta > 0) await new Promise(r => setTimeout(r, falta));
       data.ft = ft;
+      data.wd = navigator.webdriver ? '1' : '0'; // navegador automatizado
       try {
         const r = await fetch('/api/newsletter', {
           method: 'POST',

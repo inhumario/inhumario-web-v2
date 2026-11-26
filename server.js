@@ -282,6 +282,7 @@ app.get("/api/prefill/:token", (req, res) => {
 // El email con el enlace de la guía lo envía Mautic (campaña de bienvenida).
 const MAUTIC_BASE = process.env.MAUTIC_BASE || "https://m.inhumario.com";
 const MAUTIC_GUIA_FORM_ID = process.env.MAUTIC_GUIA_FORM_ID; // id del form "guia-automatizaciones"
+const MAUTIC_FORM_KEY = process.env.MAUTIC_FORM_KEY || ""; // clave compartida con Mautic (Infisical mautic_inhumario)
 
 // ── Antibots del formulario de la guía (25-11-2026) ─────────────────────────
 // Sin captcha visible. Filtros en el servidor; al bot se le finge éxito:
@@ -317,6 +318,11 @@ function motivoBot(req, email, origen) {
   // opiniones, main.py → /api/newsletter, origen "alta-app"): no tiene token.
   // Un navegador siempre manda cabecera Origin en un POST con fetch.
   if (origen === "alta-app" && !req.headers.origin) return null;
+  // 25/26-11: altas basura con token válido y respetando los 3 s → navegadores
+  // automatizados que ejecutan la página. Una persona nunca da webdriver=true.
+  if (String(req.body.wd || "") === "1") return "webdriver";
+  if (/HeadlessChrome|PhantomJS|Puppeteer|Playwright|Selenium|python-requests|curl\/|node-fetch|axios/i
+      .test(String(req.headers["user-agent"] || ""))) return "ua_automatizado";
   const [tsStr, sig] = String(req.body.ft || "").split(".");
   const ts = parseInt(tsStr, 10);
   if (!ts || !sig) return "sin_token";
@@ -347,6 +353,11 @@ async function altaGuia(req, res, origenPorDefecto) {
   if (!rateLimit(ip)) {
     return res.status(429).json({ ok: false, error: "Demasiados envíos. Inténtalo más tarde." });
   }
+  // Rastro de cada alta aceptada, para afinar los antibots si se cuela algo.
+  const h = req.headers;
+  console.log(`[GUIA] aceptada ip=${ip} origen=${origen} email=${enmascara(email)} wd=${req.body.wd ?? "-"}` +
+    ` origin=${h.origin || "-"} referer=${h.referer || "-"} sfs=${h["sec-fetch-site"] || "-"}` +
+    ` lang=${(h["accept-language"] || "-").slice(0, 20)} ua=${String(h["user-agent"] || "-").slice(0, 160)}`);
   if (!isEmail(email)) {
     return res.status(400).json({ ok: false, error: "Email no válido." });
   }
@@ -366,6 +377,9 @@ async function altaGuia(req, res, origenPorDefecto) {
       headers: {
         "Content-Type": "application/x-www-form-urlencoded",
         "X-Forwarded-For": ip,
+        // Mautic (Apache, conf zz-formguard) rechaza todo POST a /form/submit sin esta clave:
+        // así solo entra lo que pasa por aquí.
+        ...(MAUTIC_FORM_KEY ? { "X-Form-Key": MAUTIC_FORM_KEY } : {}),
       },
       body: body.toString(),
       redirect: "manual", // Mautic responde 302 al terminar
@@ -579,6 +593,7 @@ ${content}
       const falta = 3300 - (Date.now() - gT0);
       if (falta > 0) await new Promise(r => setTimeout(r, falta));
       data.ft = ft;
+      data.wd = navigator.webdriver ? '1' : '0'; // navegador automatizado
       try {
         const r = await fetch('/api/guia', {
           method: 'POST',
