@@ -338,18 +338,142 @@ function enmascara(email) {
   const [u, d] = String(email || "").split("@");
   return (u || "").slice(0, 3) + "***@" + (d || "");
 }
+// Señales del navegador para el log (sin datos personales).
+function senales(req) {
+  const h = req.headers;
+  return `origin=${h.origin || "-"} referer=${h.referer || "-"} sfs=${h["sec-fetch-site"] || "-"}` +
+    ` lang=${(h["accept-language"] || "-").slice(0, 20)} ua=${String(h["user-agent"] || "-").slice(0, 160)}`;
+}
+
+// Alta en Mautic (submit del form de la guía). true si Mautic la aceptó.
+async function enviarAMautic(email, origen, ip) {
+  const body = new URLSearchParams();
+  body.set("mauticform[email]", email);
+  body.set("mauticform[origen]", origen);
+  body.set("mauticform[formId]", MAUTIC_GUIA_FORM_ID);
+  body.set("mauticform[return]", "");
+  body.set("mauticform[formName]", "guia_autom");
+  const r = await fetch(`${MAUTIC_BASE}/form/submit?formId=${MAUTIC_GUIA_FORM_ID}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      "X-Forwarded-For": ip,
+      // Mautic (Apache, conf zz-formguard) rechaza todo POST a /form/submit sin esta clave:
+      // así solo entra lo que pasa por aquí.
+      ...(MAUTIC_FORM_KEY ? { "X-Form-Key": MAUTIC_FORM_KEY } : {}),
+    },
+    body: body.toString(),
+    redirect: "manual", // Mautic responde 302 al terminar
+  });
+  if (r.status >= 400) {
+    console.error("[GUIA] Mautic", r.status, (await r.text()).slice(0, 300));
+    return false;
+  }
+  return true;
+}
+
+// ── Doble confirmación por correo (27-11-2026) ──────────────────────────────
+// El 26-11 se coló un alta con navegador real (wd=0, Chrome normal, salida de
+// Tor) y el email de un tercero: nada en la petición la distingue de una
+// persona. Desde ahora el formulario NO da de alta en Mautic: manda un correo
+// con un enlace firmado y el alta se hace cuando el dueño del buzón pulsa el
+// botón de la página de confirmación (botón con POST: los antivirus de correo
+// que abren los enlaces no confirman solos). Sin confirmación no hay contacto.
+const SES_SMTP_HOST = process.env.SES_SMTP_HOST;
+const SES_SMTP_PORT = parseInt(process.env.SES_SMTP_PORT || "587", 10);
+const SES_SMTP_USER = process.env.SES_SMTP_USER;
+const SES_SMTP_PASSWORD = process.env.SES_SMTP_PASSWORD;
+const GUIA_FROM = process.env.GUIA_FROM || '"Mario Cuadrado · Inhumario" <hola@inhumario.com>';
+const SITIO = process.env.SITIO_URL || "https://www.inhumario.com";
+const GUIA_PDF = "/descargas/guia-automatizaciones-inhumario.pdf";
+const DOI_ACTIVA = !!(SES_SMTP_HOST && SES_SMTP_USER && SES_SMTP_PASSWORD);
+if (!DOI_ACTIVA) console.error("[GUIA] ⚠️ SES_SMTP_* sin configurar: no hay doble confirmación, las altas van directas a Mautic");
+const mailerGuia = DOI_ACTIVA ? nodemailer.createTransport({
+  host: SES_SMTP_HOST,
+  port: SES_SMTP_PORT,
+  secure: SES_SMTP_PORT === 465,
+  auth: { user: SES_SMTP_USER, pass: SES_SMTP_PASSWORD },
+}) : null;
+const DOI_MAX_MS = 7 * 24 * 60 * 60 * 1000;   // el enlace vale 7 días
+const DOI_REENVIO_MS = 10 * 60 * 1000;        // un correo por dirección cada 10 min
+const DOI_MAX_DIA = 3;                        // y como mucho 3 al día
+const MSG_CONFIRMA = "✅ Casi está: te acabo de enviar un correo para confirmar tu email. Ábrelo, pulsa el botón y la guía es tuya.";
+const doiEnviados = new Map();    // email -> [horas de envío] (freno al bombardeo de un buzón)
+const doiConfirmados = new Map(); // firma -> hora (un enlace da de alta una sola vez)
+setInterval(() => {
+  const ahora = Date.now();
+  for (const [e, ts] of doiEnviados) {
+    const vivos = ts.filter((t) => ahora - t < 24 * 60 * 60 * 1000);
+    if (vivos.length) doiEnviados.set(e, vivos); else doiEnviados.delete(e);
+  }
+  for (const [s, t] of doiConfirmados) if (ahora - t > DOI_MAX_MS) doiConfirmados.delete(s);
+}, 60 * 60 * 1000).unref();
+
+function firmaDoi(payload) {
+  return crypto.createHmac("sha256", FT_SECRET).update("doi|" + payload).digest("base64url").slice(0, 32);
+}
+function tokenDoi(email, origen) {
+  const payload = Buffer.from(JSON.stringify({ e: email, o: origen, t: Date.now() })).toString("base64url");
+  return `${payload}.${firmaDoi(payload)}`;
+}
+// { email, origen, firma } si el enlace es bueno; { error: "falso" | "caducado" } si no.
+function leeDoi(token) {
+  const [payload, sig] = String(token || "").split(".");
+  if (!payload || !sig) return { error: "falso" };
+  const a = Buffer.from(sig), b = Buffer.from(firmaDoi(payload));
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return { error: "falso" };
+  let d;
+  try { d = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")); } catch { return { error: "falso" }; }
+  if (!d || !isEmail(d.e) || !d.t) return { error: "falso" };
+  if (Date.now() - d.t > DOI_MAX_MS) return { error: "caducado" };
+  return { email: d.e, origen: clean(d.o, 60) || "blog", firma: sig, pedido: d.t };
+}
+
+async function enviaConfirmacion(email, origen) {
+  const enlace = `${SITIO}/guia/confirmar?c=${tokenDoi(email, origen)}`;
+  const text = [
+    "Hola:",
+    "",
+    "Alguien —espero que tú— ha pedido en inhumario.com la guía «Las automatizaciones que usamos en nuestra propia tienda».",
+    "",
+    "Para enviártela solo falta confirmar que este correo es tuyo. Abre este enlace y pulsa el botón:",
+    enlace,
+    "",
+    "El enlace vale 7 días. Si no has sido tú, no hagas nada: sin confirmación no te apunto a nada ni te llegará ningún correo más.",
+    "",
+    "Mario Cuadrado",
+    "Inhumario · inhumario.com",
+  ].join("\n");
+  const html = `
+<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif; max-width:560px; margin:0 auto; padding:8px 4px; color:#111; font-size:16px; line-height:1.6;">
+  <p style="margin:0 0 16px;">Hola:</p>
+  <p style="margin:0 0 16px;">Alguien —espero que tú— ha pedido en inhumario.com la guía <strong>«Las automatizaciones que usamos en nuestra propia tienda»</strong>.</p>
+  <p style="margin:0 0 22px;">Para enviártela solo falta confirmar que este correo es tuyo:</p>
+  <p style="margin:0 0 26px;"><a href="${escapeHtml(enlace)}" style="display:inline-block; background:#FF8080; color:#111; font-weight:700; text-decoration:none; padding:13px 24px; border-radius:8px;">Confirmar y recibir la guía</a></p>
+  <p style="margin:0 0 22px; color:#969698; font-size:14px;">El enlace vale 7 días. Si no has sido tú, no hagas nada: sin confirmación no te apunto a nada ni te llegará ningún correo más.</p>
+  <p style="margin:0;">Mario Cuadrado<br><span style="color:#969698;">Inhumario · <a href="https://www.inhumario.com" style="color:#969698;">inhumario.com</a></span></p>
+</div>`;
+  await mailerGuia.sendMail({
+    from: GUIA_FROM,
+    to: email,
+    subject: "Confirma tu email y te envío la guía",
+    text,
+    html,
+  });
+}
 
 async function altaGuia(req, res, origenPorDefecto) {
   const ip = (req.headers["x-forwarded-for"] || req.ip || "").split(",")[0].trim();
   const email = clean(req.body.email, 200);
   const origen = clean(req.body.origen, 60) || origenPorDefecto;
+  const okMsg = DOI_ACTIVA ? MSG_CONFIRMA : undefined; // lo mismo para el bot que para la persona
   const bot = motivoBot(req, email, origen);
   if (bot) {
     console.warn(`[GUIA] descartado (${bot}) ip=${ip} origen=${origen} email=${enmascara(email)}`);
     if (FT_RECARGAR.has(bot)) {
       return res.status(400).json({ ok: false, error: "La página ha caducado: recárgala e inténtalo de nuevo." });
     }
-    return res.status(200).json({ ok: true }); // fingir éxito al bot
+    return res.status(200).json({ ok: true, msg: okMsg }); // fingir éxito al bot
   }
   if (!rateLimit(ip)) {
     return res.status(429).json({ ok: false, error: "Demasiados envíos. Inténtalo más tarde." });
@@ -361,34 +485,29 @@ async function altaGuia(req, res, origenPorDefecto) {
     console.error("[GUIA] MAUTIC_GUIA_FORM_ID no configurado");
     return res.status(500).json({ ok: false, error: "Servicio no disponible." });
   }
+  // La app de reseñas da de alta de servidor a servidor a quien ya se ha
+  // registrado en ella (misma excepción que en motivoBot): va directa a Mautic.
+  const deLaApp = origen === "alta-app" && !req.headers.origin;
   try {
-    const body = new URLSearchParams();
-    body.set("mauticform[email]", email);
-    body.set("mauticform[origen]", origen);
-    body.set("mauticform[formId]", MAUTIC_GUIA_FORM_ID);
-    body.set("mauticform[return]", "");
-    body.set("mauticform[formName]", "guia_autom");
-    const r = await fetch(`${MAUTIC_BASE}/form/submit?formId=${MAUTIC_GUIA_FORM_ID}`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-        "X-Forwarded-For": ip,
-        // Mautic (Apache, conf zz-formguard) rechaza todo POST a /form/submit sin esta clave:
-        // así solo entra lo que pasa por aquí.
-        ...(MAUTIC_FORM_KEY ? { "X-Form-Key": MAUTIC_FORM_KEY } : {}),
-      },
-      body: body.toString(),
-      redirect: "manual", // Mautic responde 302 al terminar
-    });
-    if (r.status >= 400) {
-      console.error("[GUIA] Mautic", r.status, (await r.text()).slice(0, 300));
+    if (DOI_ACTIVA && !deLaApp) {
+      const clave = email.toLowerCase();
+      const ahora = Date.now();
+      const previos = (doiEnviados.get(clave) || []).filter((t) => ahora - t < 24 * 60 * 60 * 1000);
+      if (previos.length >= DOI_MAX_DIA || (previos.length && ahora - previos[previos.length - 1] < DOI_REENVIO_MS)) {
+        console.warn(`[GUIA] confirmación no reenviada (ya enviada) ip=${ip} origen=${origen} email=${enmascara(email)}`);
+        return res.json({ ok: true, msg: okMsg });
+      }
+      await enviaConfirmacion(email, origen);
+      previos.push(ahora);
+      doiEnviados.set(clave, previos);
+      // Rastro de cada petición que pasa los filtros, para afinar los antibots.
+      console.log(`[GUIA] confirmación enviada ip=${ip} origen=${origen} email=${enmascara(email)} wd=${req.body.wd ?? "-"} ${senales(req)}`);
+      return res.json({ ok: true, msg: okMsg });
+    }
+    if (!(await enviarAMautic(email, origen, ip))) {
       return res.status(500).json({ ok: false, error: "No se pudo completar el alta. Inténtalo más tarde." });
     }
-    // Rastro de cada alta aceptada, para afinar los antibots si se cuela algo.
-    const h = req.headers;
-    console.log(`[GUIA] aceptada ip=${ip} origen=${origen} email=${enmascara(email)} wd=${req.body.wd ?? "-"}` +
-      ` origin=${h.origin || "-"} referer=${h.referer || "-"} sfs=${h["sec-fetch-site"] || "-"}` +
-      ` lang=${(h["accept-language"] || "-").slice(0, 20)} ua=${String(h["user-agent"] || "-").slice(0, 160)}`);
+    console.log(`[GUIA] aceptada ip=${ip} origen=${origen} email=${enmascara(email)} wd=${req.body.wd ?? "-"} ${senales(req)}`);
     return res.json({ ok: true });
   } catch (err) {
     console.error("[GUIA] error:", err.message);
@@ -397,6 +516,88 @@ async function altaGuia(req, res, origenPorDefecto) {
 }
 
 app.post("/api/guia", (req, res) => altaGuia(req, res, "blog"));
+
+// Página a la que lleva el enlace del correo. GET solo enseña el botón; el
+// alta en Mautic se hace con el POST del botón.
+function paginaConfirmar(res, { estado = 200, eyebrow, titulo, texto, cuerpo }) {
+  res.status(estado);
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("Referrer-Policy", "no-referrer"); // el enlace lleva el token: que no viaje a otros sitios
+  res.send(pageShell({
+    title: `${titulo} · Inhumario`,
+    description: "Confirmación del email para recibir la guía de automatizaciones de Inhumario.",
+    robots: "noindex, nofollow",
+    sinGuia: true,
+    content: `
+<section class="blog-hero dark" style="background:#111;">
+  <div class="wrap">
+    <div class="eyebrow">${escapeHtml(eyebrow)}</div>
+    <h1 style="font-size:clamp(30px,4.6vw,50px); color:#fff;">${escapeHtml(titulo)}</h1>
+    <p class="lead">${escapeHtml(texto)}</p>
+  </div>
+</section>
+<section style="padding:60px 0 80px;">
+  <div class="wrap">
+    ${cuerpo}
+  </div>
+</section>`,
+  }));
+}
+const BTN_CORAL = "display:inline-block; padding:14px 26px; border-radius:8px; border:0; background:#FF8080; color:#111; font-weight:700; font-size:1.05rem; cursor:pointer; text-decoration:none;";
+function enlaceMalo(res, error) {
+  return paginaConfirmar(res, {
+    estado: error === "caducado" ? 410 : 400,
+    eyebrow: "Guía gratuita",
+    titulo: error === "caducado" ? "Este enlace ha caducado." : "Este enlace no es válido.",
+    texto: "Pide la guía otra vez y te mando un enlace nuevo al momento.",
+    cuerpo: `<a href="/?de=reintento#guia" style="${BTN_CORAL}">Pedir la guía de nuevo</a>`,
+  });
+}
+
+app.get("/guia/confirmar", (req, res) => {
+  const d = leeDoi(req.query.c);
+  if (d.error) return enlaceMalo(res, d.error);
+  return paginaConfirmar(res, {
+    eyebrow: "Último paso",
+    titulo: "Confirma tu email y la guía es tuya.",
+    texto: `Vamos a enviarla a ${d.email}.`,
+    cuerpo: `<form method="POST" action="/guia/confirmar">
+      <input type="hidden" name="c" value="${escapeHtml(String(req.query.c))}">
+      <button type="submit" style="${BTN_CORAL}">Confirmar y recibir la guía</button>
+    </form>
+    <p style="color:var(--mute); margin-top:18px;">Si no has pedido la guía, cierra esta página: no te apuntaremos a nada.</p>`,
+  });
+});
+
+app.post("/guia/confirmar", async (req, res) => {
+  const ip = (req.headers["x-forwarded-for"] || req.ip || "").split(",")[0].trim();
+  const d = leeDoi(req.body.c);
+  if (d.error) return enlaceMalo(res, d.error);
+  try {
+    if (!doiConfirmados.has(d.firma)) {
+      if (!(await enviarAMautic(d.email, d.origen, ip))) throw new Error("Mautic no aceptó el alta");
+      doiConfirmados.set(d.firma, Date.now());
+      console.log(`[GUIA] aceptada (confirmada por correo) ip=${ip} origen=${d.origen} email=${enmascara(d.email)}` +
+        ` espera=${Math.round((Date.now() - d.pedido) / 1000)}s ${senales(req)}`);
+    }
+  } catch (err) {
+    console.error("[GUIA] error al confirmar:", err.message);
+    return paginaConfirmar(res, {
+      estado: 500,
+      eyebrow: "Guía gratuita",
+      titulo: "No he podido completar el alta.",
+      texto: "Vuelve a pulsar el enlace del correo dentro de unos minutos.",
+      cuerpo: "",
+    });
+  }
+  return paginaConfirmar(res, {
+    eyebrow: "Confirmado",
+    titulo: "Hecho: la guía va de camino a tu correo.",
+    texto: "Si prefieres no esperar, también puedes descargarla aquí mismo.",
+    cuerpo: `<a href="${GUIA_PDF}" style="${BTN_CORAL}">Descargar la guía (PDF)</a>
+    <p style="margin-top:22px;"><a href="/blog">Mientras llega, los casos del blog →</a></p>`,
+  });
+});
 
 app.get("/api/health", (req, res) => res.json({ ok: true, version: "1.0" }));
 
@@ -500,7 +701,7 @@ const PUBLISHER = {
   "logo": { "@type": "ImageObject", "url": "https://www.inhumario.com/assets/icon-square-512.png" },
 };
 
-function pageShell({ title, description, canonical, ogImage, ogType, robots, extraHead, jsonld, content }) {
+function pageShell({ title, description, canonical, ogImage, ogType, robots, extraHead, jsonld, content, sinGuia }) {
   const desc = metaDesc(description);
   return `<!DOCTYPE html>
 <html lang="es">
@@ -535,7 +736,7 @@ ${jsonld ? `<script type="application/ld+json">${jsonld}</script>` : ""}
 
 ${content}
 
-<section id="guia" style="background:#111; padding:60px 0;">
+${sinGuia ? "" : `<section id="guia" style="background:#111; padding:60px 0;">
   <div class="wrap" style="max-width:680px; text-align:center;">
     <div class="eyebrow" style="color:#B5B5B5;">Guía gratuita</div>
     <h2 style="color:#fff; font-size:1.6rem; margin:0 0 10px;">📘 Las automatizaciones que usamos en nuestra propia tienda</h2>
@@ -547,7 +748,7 @@ ${content}
       <div id="guia-status" role="status" aria-live="polite" style="flex-basis:100%; color:#B5B5B5; margin-top:8px; min-height:1.2em;"></div>
     </form>
   </div>
-</section>
+</section>`}
 
 <footer>
   <div class="wrap">
@@ -603,7 +804,7 @@ ${content}
         });
         const j = await r.json();
         if (j.ok) {
-          status.textContent = '✅ ¡Hecho! Revisa tu email: la guía va de camino.';
+          status.textContent = j.msg || '✅ ¡Hecho! Revisa tu email: la guía va de camino.';
           gForm.querySelector('[name=email]').value = '';
         } else {
           status.textContent = j.error || 'No se pudo completar el alta.';

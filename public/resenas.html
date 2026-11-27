@@ -427,7 +427,7 @@
         });
         const j = await r.json();
         if (j.ok) {
-          status.textContent = '✅ ¡Dentro! Te escribimos pronto.';
+          status.textContent = j.msg || '✅ ¡Dentro! Te escribimos pronto.';
           nlForm.querySelector('[name=email]').value = '';
         } else {
           status.textContent = j.error || 'No se pudo completar el alta.';

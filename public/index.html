@@ -421,7 +421,7 @@
         });
         const j = await r.json();
         if (j.ok) {
-          status.textContent = '✅ ¡Hecho! Revisa tu email: la guía va de camino.';
+          status.textContent = j.msg || '✅ ¡Hecho! Revisa tu email: la guía va de camino.';
           nlForm.querySelector('[name=email]').value = '';
         } else {
           status.textContent = j.error || 'No se pudo completar el alta.';
